@@ -1,4 +1,4 @@
-# Tier 2 Production API Server Requirements (No PyTorch / SentenceTransformers)
+# Tier 2 Production API Server Requirements (Groq-only, No PyTorch / SentenceTransformers)
 langgraph>=1.2
 groq>=1.0
 geopandas==1.1.4
@@ -12,9 +12,9 @@ boto3>=1.35
 fastapi>=0.115
 uvicorn[standard]>=0.30
 python-multipart>=0.0.9
-opentelemetry-api>=1.28.0
-opentelemetry-sdk>=1.28.0
-opentelemetry-exporter-otlp-proto-http>=1.28.0
-opentelemetry-instrumentation-fastapi>=0.49b0
-opentelemetry-instrumentation-requests>=0.49b0
-opentelemetry-instrumentation-logging>=0.49b0
+opentelemetry-api>=1.28.0,<1.46.0
+opentelemetry-sdk>=1.28.0,<1.46.0
+opentelemetry-exporter-otlp-proto-http>=1.28.0,<1.46.0
+opentelemetry-instrumentation-fastapi>=0.49b0,<0.67b0
+opentelemetry-instrumentation-requests>=0.49b0,<0.67b0
+opentelemetry-instrumentation-logging>=0.49b0,<0.67b0

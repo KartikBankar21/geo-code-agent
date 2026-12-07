@@ -33,14 +33,6 @@ def init_telemetry(service_name: str, app=None) -> None:
     from opentelemetry.sdk.trace import TracerProvider
     from opentelemetry.sdk.trace.export import BatchSpanProcessor
 
-    try:
-        from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
-    except ImportError:
-        from opentelemetry.exporter.otlp.proto.http.log_exporter import OTLPLogExporter
-
-    from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
-    from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
-
     resource = Resource.create(
         {
             "service.name": service_name,
@@ -64,15 +56,31 @@ def init_telemetry(service_name: str, app=None) -> None:
     meter_provider = MeterProvider(resource=resource, metric_readers=[metric_reader])
     metrics.set_meter_provider(meter_provider)
 
-    # 3. Logs -> Grafana Loki (with automatic trace_id & span_id injection)
-    logger_provider = LoggerProvider(resource=resource)
-    logger_provider.add_log_record_processor(
-        BatchLogRecordProcessor(OTLPLogExporter(endpoint=f"{endpoint}/v1/logs"))
-    )
+    # 3. Logs -> Grafana Loki (version-resilient across OTel SDK releases)
     LoggingInstrumentor().instrument(set_logging_format=True)
-    otel_handler = LoggingHandler(level=logging.INFO, logger_provider=logger_provider)
-    logging.getLogger().addHandler(otel_handler)
-    logging.getLogger().setLevel(logging.INFO)
+    try:
+        try:
+            from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
+        except ImportError:
+            from opentelemetry.exporter.otlp.proto.http.log_exporter import OTLPLogExporter
+
+        from opentelemetry.sdk._logs import LoggerProvider
+        from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
+
+        try:
+            from opentelemetry.sdk._logs import LoggingHandler
+        except ImportError:
+            from opentelemetry.sdk._logs.handler import LoggingHandler
+
+        logger_provider = LoggerProvider(resource=resource)
+        logger_provider.add_log_record_processor(
+            BatchLogRecordProcessor(OTLPLogExporter(endpoint=f"{endpoint}/v1/logs"))
+        )
+        otel_handler = LoggingHandler(level=logging.INFO, logger_provider=logger_provider)
+        logging.getLogger().addHandler(otel_handler)
+        logging.getLogger().setLevel(logging.INFO)
+    except ImportError:
+        pass
 
     # Auto-instrument outbound `requests` (propagates W3C traceparent to Tier 3)
     RequestsInstrumentor().instrument()
