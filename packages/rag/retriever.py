@@ -1,4 +1,5 @@
 import os
+import threading
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -51,6 +52,7 @@ class GeoRetriever:
         library_name: str,
         model_name: str | None = None,
     ):
+        self._local_lock = threading.Lock()
         self.library = get_library(library_name)
         self.collection_name = f"{library_name}_docs"
 
@@ -87,11 +89,13 @@ class GeoRetriever:
 
         if self.cloud_inference:
             qdrant_query = models.Document(text=query, model=self.model_name)
+            # execute client.query_points(...) lock-free over HTTPS
         else:
-            qdrant_query = self.model.encode(
-                query,
-                normalize_embeddings=True,
-            ).tolist()
+            with self._local_lock:
+                qdrant_query = self.model.encode(
+                    query,
+                    normalize_embeddings=True,
+                ).tolist()
 
         results = self.client.query_points(
             collection_name=self.collection_name,
@@ -125,6 +129,7 @@ class MultiLibraryRetriever:
     """
 
     def __init__(self, model_name: str | None = None):
+        self._local_lock = threading.Lock()
         self.client, self.cloud_inference = _build_qdrant_client()
         self.model_name = model_name or (
             CLOUD_MODEL_NAME if self.cloud_inference else LOCAL_MODEL_NAME
@@ -167,11 +172,13 @@ class MultiLibraryRetriever:
 
         if self.cloud_inference:
             qdrant_query = models.Document(text=query, model=self.model_name)
+            # execute client.query_points(...) lock-free over HTTPS
         else:
-            qdrant_query = self.model.encode(
-                query,
-                normalize_embeddings=True,
-            ).tolist()
+            with self._local_lock:
+                qdrant_query = self.model.encode(
+                    query,
+                    normalize_embeddings=True,
+                ).tolist()
 
         all_results = []
 

@@ -1,4 +1,5 @@
 import os
+import threading
 
 from packages.agent.llm import get_llm_provider
 from packages.agent.tools import ToolRegistry
@@ -22,23 +23,34 @@ _sandbox_duration = _agent_meter.create_histogram(
     unit="s",
 )
 
-# Reusable local executor so variables persist across multi-step chunks
-_local_executor: Executor | None = None
+_local_executors: dict[str, Executor] = {}
+_local_executors_lock = threading.Lock()
 
 
-def _get_local_executor() -> Executor:
-    global _local_executor
-    if _local_executor is None:
-        _local_executor = Executor()
-        _local_executor.start()
-    return _local_executor
+
+def _get_local_executor(conversation_id: str = "default") -> Executor:
+    with _local_executors_lock:
+        executor = _local_executors.get(conversation_id)
+        if executor is None:
+            executor = Executor()
+            executor.start()
+            _local_executors[conversation_id] = executor
+        return executor
 
 
-def reset_local_executor() -> None:
-    global _local_executor
-    if _local_executor is not None:
-        _local_executor.stop()
-        _local_executor = None
+def reset_local_executor(conversation_id: str | None = None) -> None:
+    with _local_executors_lock:
+        if conversation_id is not None:
+            executor = _local_executors.pop(conversation_id, None)
+            if executor is not None:
+                executor.stop()
+            return
+
+        executors = list(_local_executors.values())
+        _local_executors.clear()
+
+    for executor in executors:
+        executor.stop()
 
 
 def _format_docs(docs: list[dict], max_docs: int = 4, max_chars_per_doc: int = 1200) -> str:
@@ -435,8 +447,9 @@ def execute_code(state):
                 turn_id=turn_id,
             )
         else:
-            executor = _get_local_executor()
-            print("\n[SANDBOX LOCAL] Executing chunk in persistent namespace...")
+            conversation_id = state.get("conversation_id", "default")
+            executor = _get_local_executor(conversation_id)
+            print(f"\n[SANDBOX LOCAL] Executing chunk in persistent namespace (session={conversation_id})...")
             result = executor.execute(code)
 
         span.set_attribute("sandbox.status", result.status)

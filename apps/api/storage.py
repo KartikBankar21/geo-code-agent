@@ -221,13 +221,13 @@ def delete_conversation(conversation_id: str) -> None:
 
 def create_turn(conversation_id: str, task: str) -> dict:
     """
-    Start a new turn in a conversation, seeding its starting
-    documentation/dataset-observation context from the most recent
-    prior turn (if any) - this is what lets "continue this
-    conversation" skip re-discovering layers/docs already gathered.
+    Atomically allocate the next monotonic turn_index for a conversation
+    and seed context from the most recent prior turn.
     """
+    turn_id = uuid.uuid4().hex
+    now = _now()
 
-    with _connect() as conn:
+    with _write_lock, _connect() as conn:
         previous = conn.execute(
             """
             SELECT turn_index, retrieved_docs, dataset_observations
@@ -239,14 +239,10 @@ def create_turn(conversation_id: str, task: str) -> dict:
             (conversation_id,),
         ).fetchone()
 
-    turn_index = (previous["turn_index"] + 1) if previous else 0
-    seed_docs = previous["retrieved_docs"] if previous else "[]"
-    seed_observations = previous["dataset_observations"] if previous else "[]"
+        turn_index = (previous["turn_index"] + 1) if previous else 0
+        seed_docs = previous["retrieved_docs"] if previous else "[]"
+        seed_observations = previous["dataset_observations"] if previous else "[]"
 
-    turn_id = uuid.uuid4().hex
-    now = _now()
-
-    with _write_lock, _connect() as conn:
         conn.execute(
             """
             INSERT INTO turns
@@ -258,7 +254,48 @@ def create_turn(conversation_id: str, task: str) -> dict:
             (turn_id, conversation_id, turn_index, task, seed_docs, seed_observations, now),
         )
 
-    touch_conversation(conversation_id)
+        conn.execute(
+            "UPDATE conversations SET updated_at = ? WHERE id = ?",
+            (now, conversation_id),
+        )
+
+    return get_turn(turn_id)
+
+
+def refresh_turn_seed_context(turn_id: str) -> dict:
+    """
+    Re-seed retrieved_docs and dataset_observations from the latest
+    completed prior turn right before a queued follow-up turn begins running.
+    """
+    with _write_lock, _connect() as conn:
+        current = conn.execute(
+            "SELECT conversation_id, turn_index FROM turns WHERE id = ?",
+            (turn_id,),
+        ).fetchone()
+
+        if current is None:
+            raise ValueError(f"Turn not found: {turn_id}")
+
+        previous = conn.execute(
+            """
+            SELECT retrieved_docs, dataset_observations
+            FROM turns
+            WHERE conversation_id = ? AND turn_index < ? AND status = 'completed'
+            ORDER BY turn_index DESC
+            LIMIT 1
+            """,
+            (current["conversation_id"], current["turn_index"]),
+        ).fetchone()
+
+        if previous is not None:
+            conn.execute(
+                """
+                UPDATE turns
+                SET retrieved_docs = ?, dataset_observations = ?
+                WHERE id = ?
+                """,
+                (previous["retrieved_docs"], previous["dataset_observations"], turn_id),
+            )
 
     return get_turn(turn_id)
 

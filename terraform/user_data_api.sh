@@ -32,6 +32,10 @@ OTEL_EXPORTER_OTLP_HEADERS=${otel_headers}
 LANGCHAIN_TRACING_V2=${langchain_tracing}
 LANGCHAIN_API_KEY=${langchain_api_key}
 LANGCHAIN_PROJECT=geo-code-agent
+MAX_CONCURRENT_WORKFLOWS=2
+GROQ_MAX_CONCURRENCY=2
+GROQ_RPM_LIMIT=0
+GROQ_TPM_LIMIT=0
 EOF
 
 cat <<EOF > /etc/systemd/system/geo-api.service

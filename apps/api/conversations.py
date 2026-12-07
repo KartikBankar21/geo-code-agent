@@ -1,9 +1,9 @@
-import os
 import asyncio
 import json
-import queue
+import os
 import threading
-import uuid
+import time
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -13,38 +13,219 @@ from fastapi.responses import StreamingResponse
 from apps.api import config, storage
 from apps.api.datasets import _discover_dataset
 from apps.api.schemas import (
+    ContinueConversationRequest,
+    ContinueConversationResponse,
     ConversationCreateRequest,
     ConversationCreateResponse,
     ConversationDetail,
     ConversationListResponse,
-    ContinueConversationRequest,
-    ContinueConversationResponse,
-    TaskEvent,
     TurnSummary,
 )
+from packages.observability.otel import get_meter
 
 router = APIRouter(prefix="/api/conversations", tags=["conversations"])
+
+MAX_CONCURRENT_WORKFLOWS = max(1, int(os.getenv("MAX_CONCURRENT_WORKFLOWS", "2")))
+
+_api_meter = get_meter("geo-agent.api")
+_active_workflows_gauge = _api_meter.create_up_down_counter(
+    name="geo_agent.api.active_workflows",
+    description="Number of LangGraph workflows currently executing",
+    unit="1",
+)
+_queue_depth_gauge = _api_meter.create_up_down_counter(
+    name="geo_agent.api.workflow_queue_depth",
+    description="Number of turns waiting in the API workflow scheduler",
+    unit="1",
+)
+_queue_wait_hist = _api_meter.create_histogram(
+    name="geo_agent.api.workflow_queue_wait_seconds",
+    description="Time a workflow turn spent queued before starting execution",
+    unit="s",
+)
+_workflow_duration_hist = _api_meter.create_histogram(
+    name="geo_agent.api.workflow_duration_seconds",
+    description="End-to-end LangGraph turn execution duration",
+    unit="s",
+)
+_failed_workflows_counter = _api_meter.create_counter(
+    name="geo_agent.api.failed_workflows",
+    description="Count of workflow turns ending in failed status",
+    unit="1",
+)
 
 
 @dataclass
 class LiveTurn:
-    """In-memory buffer for a turn's events while it's actively running.
-
-    This exists purely so the SSE endpoint can poll something fast and
-    in-process; SQLite (via `storage`) is written through at the same
-    time and remains the durable copy used once a turn finishes or the
-    server restarts.
-    """
+    """In-memory buffer for a turn's events while it is queued or running."""
 
     events: list[dict[str, Any]] = field(default_factory=list)
-    status: str = "running"
+    status: str = "queued"
     error: str | None = None
     lock: threading.Lock = field(default_factory=threading.Lock)
 
 
 LIVE_TURNS: dict[str, LiveTurn] = {}
 
-_job_queue: "queue.Queue[str | None]" = queue.Queue()
+
+class BoundedWorkflowScheduler:
+    """
+    Bounded workflow worker pool with global concurrency limit (default 2)
+    and strict per-conversation FIFO serialization.
+
+    A queued follow-up turn for an already-active conversation waits in its
+    per-conversation queue without consuming one of the global worker slots.
+    """
+
+    def __init__(self, max_workers: int = MAX_CONCURRENT_WORKFLOWS):
+        self.max_workers = max_workers
+        self._cond = threading.Condition()
+        self._active_workflows = 0
+        self._active_conversations: set[str] = set()
+        self._conversation_queues: dict[str, deque[str]] = {}
+        self._ready_conversations: deque[str] = deque()
+        self._enqueued_at: dict[str, float] = {}
+        self._shutdown = False
+        self._workers: list[threading.Thread] = []
+
+    def start(self) -> None:
+        with self._cond:
+            alive = [t for t in self._workers if t.is_alive()]
+            if len(alive) == self.max_workers and not self._shutdown:
+                return
+
+            self._shutdown = False
+            self._workers = []
+            for idx in range(self.max_workers):
+                t = threading.Thread(
+                    target=self._worker_loop,
+                    name=f"geo-workflow-worker-{idx}",
+                    daemon=True,
+                )
+                t.start()
+                self._workers.append(t)
+
+    def shutdown(self, timeout: float = 5.0) -> None:
+        with self._cond:
+            self._shutdown = True
+            self._cond.notify_all()
+            workers = list(self._workers)
+
+        for t in workers:
+            t.join(timeout=timeout)
+
+        with self._cond:
+            self._workers = []
+            self._active_workflows = 0
+            self._active_conversations.clear()
+            self._conversation_queues.clear()
+            self._ready_conversations.clear()
+            self._enqueued_at.clear()
+
+    def submit(self, conversation_id: str, turn_id: str) -> None:
+        with self._cond:
+            q = self._conversation_queues.get(conversation_id)
+            if q is None:
+                q = deque()
+                self._conversation_queues[conversation_id] = q
+                if conversation_id not in self._active_conversations:
+                    self._ready_conversations.append(conversation_id)
+            elif not q and conversation_id not in self._active_conversations:
+                self._ready_conversations.append(conversation_id)
+
+            q.append(turn_id)
+            self._enqueued_at[turn_id] = time.perf_counter()
+            _queue_depth_gauge.add(1)
+            self._cond.notify()
+
+    def cancel_conversation(self, conversation_id: str) -> list[str]:
+        """Remove any not-yet-started turns for a deleted conversation."""
+        removed: list[str] = []
+        with self._cond:
+            q = self._conversation_queues.pop(conversation_id, None)
+            if q:
+                removed = list(q)
+                for tid in removed:
+                    self._enqueued_at.pop(tid, None)
+                    _queue_depth_gauge.add(-1)
+            try:
+                self._ready_conversations.remove(conversation_id)
+            except ValueError:
+                pass
+        return removed
+
+    def stats(self) -> dict[str, int]:
+        with self._cond:
+            queued_turns = sum(len(q) for q in self._conversation_queues.values())
+            return {
+                "max_workers": self.max_workers,
+                "active_workflows": self._active_workflows,
+                "active_conversations": len(self._active_conversations),
+                "queued_turns": queued_turns,
+            }
+
+    def _acquire_next(self) -> tuple[str, str] | None:
+        with self._cond:
+            while not self._shutdown:
+                while (
+                    self._active_workflows < self.max_workers
+                    and self._ready_conversations
+                ):
+                    conv_id = self._ready_conversations.popleft()
+                    q = self._conversation_queues.get(conv_id)
+                    if not q:
+                        self._conversation_queues.pop(conv_id, None)
+                        continue
+
+                    turn_id = q.popleft()
+                    if not q:
+                        self._conversation_queues.pop(conv_id, None)
+
+                    enqueued_ts = self._enqueued_at.pop(turn_id, None)
+                    if enqueued_ts is not None:
+                        _queue_wait_hist.record(max(0.0, time.perf_counter() - enqueued_ts))
+
+                    _queue_depth_gauge.add(-1)
+                    self._active_workflows += 1
+                    self._active_conversations.add(conv_id)
+                    _active_workflows_gauge.add(1)
+                    return conv_id, turn_id
+
+                self._cond.wait()
+
+            return None
+
+    def _release(self, conversation_id: str) -> None:
+        with self._cond:
+            self._active_workflows = max(0, self._active_workflows - 1)
+            self._active_conversations.discard(conversation_id)
+            _active_workflows_gauge.add(-1)
+
+            q = self._conversation_queues.get(conversation_id)
+            if q:
+                self._ready_conversations.append(conversation_id)
+            else:
+                self._conversation_queues.pop(conversation_id, None)
+
+            self._cond.notify_all()
+
+    def _worker_loop(self) -> None:
+        while True:
+            item = self._acquire_next()
+            if item is None:
+                break
+
+            conv_id, turn_id = item
+            try:
+                _run_turn(turn_id)
+            except Exception:
+                # Defensive catch so an unexpected error never kills the worker thread
+                pass
+            finally:
+                self._release(conv_id)
+
+
+_scheduler = BoundedWorkflowScheduler(max_workers=MAX_CONCURRENT_WORKFLOWS)
 
 _graph = None
 _graph_error: str | None = None
@@ -52,14 +233,7 @@ _graph_lock = threading.Lock()
 
 
 def get_graph():
-    """Build the compiled LangGraph agent once, lazily.
-
-    Deferred rather than imported at module load, so a missing API key
-    or an unreachable Ollama host turns into a clean, catchable error
-    the first time a task is submitted, instead of crashing the whole
-    API process at startup.
-    """
-
+    """Build the compiled LangGraph agent once, lazily and thread-safely."""
     global _graph, _graph_error
 
     with _graph_lock:
@@ -75,55 +249,21 @@ def get_graph():
 
 
 def graph_already_built() -> bool:
-    """Side-effect-free check used at shutdown so closing resources
-    never itself triggers building them for the first time."""
-
     return _graph is not None
 
 
-def _worker_loop():
-    while True:
-        turn_id = _job_queue.get()
-
-        if turn_id is None:
-            _job_queue.task_done()
-            break
-
-        try:
-            _run_turn(turn_id)
-        finally:
-            _job_queue.task_done()
-
-
-_worker_thread: threading.Thread | None = None
-
-
 def start_worker():
-    """Start the background worker thread if it isn't already running.
-
-    Scoped to the app lifespan (called from main.py's startup) rather
-    than at module-import time, so it can be cleanly stopped and
-    restarted - both for a real server restart-in-process and so tests
-    that spin up multiple TestClient instances each get a live worker
-    instead of silently reusing one that already exited.
-    """
-
-    global _worker_thread
-
-    if _worker_thread is not None and _worker_thread.is_alive():
-        return
-
-    _worker_thread = threading.Thread(target=_worker_loop, daemon=True)
-    _worker_thread.start()
+    """Start the bounded workflow worker pool."""
+    _scheduler.start()
 
 
 def shutdown_worker():
-    global _worker_thread
+    """Stop the bounded workflow worker pool."""
+    _scheduler.shutdown(timeout=5.0)
 
-    if _worker_thread is not None:
-        _job_queue.put(None)
-        _worker_thread.join(timeout=5)
-        _worker_thread = None
+
+def get_scheduler_stats() -> dict[str, int]:
+    return _scheduler.stats()
 
 
 def _build_event(
@@ -250,14 +390,9 @@ def _summarize_turn_for_context(turn: dict) -> str:
 
 
 def _build_composite_task(conversation_id: str, current_turn_id: str, current_task: str) -> str:
-    """
-    Prepend a short summary of prior turns to the new task text, so the
-    agent understands what "the previous result" or "that layer" refers
-    to when a conversation is continued. The first turn in a
-    conversation is unaffected (no prior turns to summarize).
-    """
-
     conversation = storage.get_conversation(conversation_id)
+    if conversation is None:
+        return current_task
 
     prior_turns = [
         t for t in conversation["turns"] if t["id"] != current_turn_id
@@ -279,10 +414,18 @@ def _build_composite_task(conversation_id: str, current_turn_id: str, current_ta
 
 
 def _run_turn(turn_id: str):
+    start_ts = time.perf_counter()
     turn = storage.get_turn(turn_id)
-    conversation = storage.get_conversation(turn["conversation_id"])
+    if turn is None:
+        LIVE_TURNS.pop(turn_id, None)
+        return
 
-    live = LIVE_TURNS[turn_id]
+    conversation = storage.get_conversation(turn["conversation_id"])
+    if conversation is None:
+        LIVE_TURNS.pop(turn_id, None)
+        return
+
+    live = LIVE_TURNS.setdefault(turn_id, LiveTurn())
 
     graph, error = get_graph()
 
@@ -292,7 +435,13 @@ def _run_turn(turn_id: str):
         with live.lock:
             live.status = "failed"
             live.error = message
+        _failed_workflows_counter.add(1, {"reason": "graph_init_error"})
+        _workflow_duration_hist.record(time.perf_counter() - start_ts, {"status": "failed"})
         return
+
+    # Refresh seed docs/observations from any prior turn that completed while queued
+    if turn["turn_index"] > 0:
+        turn = storage.refresh_turn_seed_context(turn_id)
 
     storage.update_turn(turn_id, status="running")
     with live.lock:
@@ -311,7 +460,7 @@ def _run_turn(turn_id: str):
         "dataset_observations": turn["dataset_observations"],
         "iteration": 0,
         "conversation_id": conversation["id"],
-        "turn_id": turn_id
+        "turn_id": turn_id,
     }
 
     accumulated: dict[str, Any] = dict(initial_state)
@@ -354,6 +503,7 @@ def _run_turn(turn_id: str):
         storage.update_turn(turn_id, status="completed")
         with live.lock:
             live.status = "completed"
+        _workflow_duration_hist.record(time.perf_counter() - start_ts, {"status": "completed"})
 
     except Exception as e:
         message = str(e)
@@ -362,6 +512,8 @@ def _run_turn(turn_id: str):
             live.status = "failed"
             live.error = message
             live.events.append({"node": "server", "type": "error", "data": {"message": message}})
+        _failed_workflows_counter.add(1, {"reason": "execution_exception"})
+        _workflow_duration_hist.record(time.perf_counter() - start_ts, {"status": "failed"})
 
 
 def _resolve_dataset_file(dataset_name: str, filename: str | None):
@@ -418,8 +570,8 @@ def create_conversation(payload: ConversationCreateRequest):
 
     turn = storage.create_turn(conversation["id"], payload.task)
 
-    LIVE_TURNS[turn["id"]] = LiveTurn()
-    _job_queue.put(turn["id"])
+    LIVE_TURNS[turn["id"]] = LiveTurn(status="queued")
+    _scheduler.submit(conversation["id"], turn["id"])
 
     return ConversationCreateResponse(
         conversation_id=conversation["id"], turn_id=turn["id"]
@@ -448,6 +600,10 @@ def delete_conversation(conversation_id: str):
     if storage.get_conversation(conversation_id) is None:
         raise HTTPException(404, "Conversation not found.")
 
+    removed_turns = _scheduler.cancel_conversation(conversation_id)
+    for tid in removed_turns:
+        LIVE_TURNS.pop(tid, None)
+
     storage.delete_conversation(conversation_id)
 
     executor_url = os.getenv("SANDBOX_EXECUTOR_URL", "").strip()
@@ -471,8 +627,8 @@ def continue_conversation(conversation_id: str, payload: ContinueConversationReq
 
     turn = storage.create_turn(conversation_id, payload.task)
 
-    LIVE_TURNS[turn["id"]] = LiveTurn()
-    _job_queue.put(turn["id"])
+    LIVE_TURNS[turn["id"]] = LiveTurn(status="queued")
+    _scheduler.submit(conversation_id, turn["id"])
 
     return ContinueConversationResponse(turn_id=turn["id"])
 
@@ -481,11 +637,6 @@ def continue_conversation(conversation_id: str, payload: ContinueConversationReq
 async def stream_turn(conversation_id: str, turn_id: str):
     """
     Server-Sent Events stream of a turn's live reasoning trace.
-
-    Works for a currently-running turn. For a turn that already
-    finished (e.g. the page was reloaded), replays its persisted
-    events once and immediately sends "done" - callers can also just
-    use GET /api/conversations/{id} for that case instead.
     """
 
     live = LIVE_TURNS.get(turn_id)

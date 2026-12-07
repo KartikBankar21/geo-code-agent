@@ -42,7 +42,9 @@ def health():
         "status": "ok",
         "pool_size": len(pool_manager.containers),
         "active_sessions": len(pool_manager.last_activity),
+        "allocation": pool_manager.registry.snapshot(),
     }
+
 
 
 @app.post("/execute", dependencies=[Depends(verify_secret)])
